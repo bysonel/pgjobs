@@ -51,6 +51,11 @@ try {
       options: { timeout: { type: 'string', default: '600' }, stale: { type: 'string', default: '30' } },
     });
     if (positionals.length !== 1) fail(USAGE);
+    const timeout = Number(values.timeout);
+    const stale = Number(values.stale);
+    if (!Number.isInteger(timeout) || timeout < 1 || !Number.isInteger(stale) || stale < 3) {
+      fail('--timeout must be a whole number of seconds from 1, and --stale from 3');
+    }
     const [program, ...args] = rest.slice(split + 1);
     const stop = new AbortController();
     for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => stop.abort());
@@ -59,9 +64,9 @@ try {
       command: program,
       args,
       signal: stop.signal,
-      timeoutMs: Number(values.timeout) * 1000,
-      staleMs: Number(values.stale) * 1000,
-      heartbeatMs: Math.max(1000, Math.floor((Number(values.stale) * 1000) / 3)),
+      timeoutMs: timeout * 1000,
+      staleMs: stale * 1000,
+      heartbeatMs: Math.floor((stale * 1000) / 3),
       onJob: (job, outcome) => console.log(JSON.stringify({ job: job.id, attempt: job.attempt, outcome })),
     });
   } else if (command === 'show') {
