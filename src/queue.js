@@ -1,0 +1,168 @@
+import { readFile } from 'node:fs/promises';
+
+const UNIQUE_VIOLATION = '23505';
+const KEY = /^[\x21-\x7e]{1,200}$/;
+
+function checkKey(name, value, required) {
+  if (value == null && !required) return;
+  if (typeof value !== 'string' || !KEY.test(value)) {
+    throw new TypeError(`${name} must be 1 to 200 printable ASCII characters without spaces`);
+  }
+}
+
+/**
+ * Queue operations on a `pg` pool. Every method is one statement, so each is
+ * atomic without the caller holding a transaction.
+ */
+export function createQueue(pool) {
+  const one = async (text, values) => (await pool.query(text, values)).rows[0] ?? null;
+
+  return {
+    /** Creates the tables and indexes. Safe to run again. */
+    async migrate() {
+      await pool.query(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
+    },
+
+    /**
+     * Adds a job. With a dedupeKey, a second call with the same queue and key
+     * returns the first job instead of adding another.
+     */
+    async enqueue(queue, payload, { dedupeKey, lockKey } = {}) {
+      checkKey('queue', queue, true);
+      checkKey('dedupeKey', dedupeKey);
+      checkKey('lockKey', lockKey);
+      const created = await one(
+        `insert into pgjobs_jobs (queue, payload, dedupe_key, lock_key)
+         values ($1, $2::jsonb, $3, $4)
+         on conflict (queue, dedupe_key) where dedupe_key is not null do nothing
+         returning id`,
+        [queue, JSON.stringify(payload ?? null), dedupeKey ?? null, lockKey ?? null],
+      );
+      if (created) return { id: created.id, created: true };
+      const existing = await one('select id from pgjobs_jobs where queue = $1 and dedupe_key = $2', [queue, dedupeKey]);
+      return { id: existing.id, created: false };
+    },
+
+    /**
+     * Takes the oldest queued job whose lock key is free and marks it running.
+     * A lock key is held by a running job and also by an interrupted one,
+     * because nobody knows how far an interrupted job got.
+     */
+    async claim(queue, workerId) {
+      checkKey('queue', queue, true);
+      checkKey('workerId', workerId, true);
+      try {
+        return await one(
+          `with candidate as (
+             select j.id from pgjobs_jobs j
+             where j.queue = $1 and j.state = 'queued'
+               and (j.lock_key is null or not exists (
+                 select 1 from pgjobs_jobs held
+                 where held.queue = j.queue and held.lock_key = j.lock_key
+                   and held.state in ('running', 'interrupted')))
+             order by j.created_at, j.id
+             for update skip locked
+             limit 1)
+           update pgjobs_jobs j
+           set state = 'running', worker_id = $2, attempts = j.attempts + 1,
+               started_at = now(), heartbeat_at = now(),
+               finished_at = null, exit_code = null, error = null
+           from candidate where j.id = candidate.id
+           returning j.id, j.queue, j.payload, j.lock_key as "lockKey", j.attempts as attempt`,
+          [queue, workerId],
+        );
+      } catch (error) {
+        // Another worker started a job with the same lock key first.
+        if (error.code === UNIQUE_VIOLATION) return null;
+        throw error;
+      }
+    },
+
+    /** Returns false when this worker no longer owns the job. */
+    async heartbeat(id, workerId) {
+      const row = await one(
+        `update pgjobs_jobs set heartbeat_at = now()
+         where id = $1 and worker_id = $2 and state = 'running' returning id`,
+        [id, workerId],
+      );
+      return row !== null;
+    },
+
+    /**
+     * Records the outcome. Returns false, and changes nothing, when the job
+     * was taken away from this worker in the meantime.
+     */
+    async finish(id, workerId, { exitCode = null, error = null } = {}) {
+      const state = exitCode === 0 && error === null ? 'succeeded' : 'failed';
+      const row = await one(
+        `update pgjobs_jobs
+         set state = $3, exit_code = $4, error = $5, finished_at = now()
+         where id = $1 and worker_id = $2 and state = 'running' returning id`,
+        [id, workerId, state, exitCode, error],
+      );
+      return row !== null;
+    },
+
+    /** Stores one line of output for the current attempt. */
+    async addEvent(id, attempt, seq, line) {
+      await pool.query(
+        'insert into pgjobs_events (job_id, attempt, seq, line) values ($1, $2, $3, $4) on conflict do nothing',
+        [id, attempt, seq, line],
+      );
+    },
+
+    /**
+     * Marks running jobs with no heartbeat for staleMs as interrupted and
+     * returns their ids. They are not queued again automatically.
+     */
+    async reap(queue, staleMs) {
+      const { rows } = await pool.query(
+        `update pgjobs_jobs
+         set state = 'interrupted', error = 'worker_lost', finished_at = now()
+         where queue = $1 and state = 'running'
+           and heartbeat_at < now() - ($2::double precision * interval '1 millisecond')
+         returning id`,
+        [queue, staleMs],
+      );
+      return rows.map((row) => row.id);
+    },
+
+    /** Queues a failed or interrupted job again. Returns false otherwise. */
+    async retry(id) {
+      const row = await one(
+        `update pgjobs_jobs set state = 'queued', worker_id = null, heartbeat_at = null
+         where id = $1 and state in ('failed', 'interrupted') returning id`,
+        [id],
+      );
+      return row !== null;
+    },
+
+    /** Gives up on an interrupted job and releases its lock key. */
+    async abandon(id) {
+      const row = await one(
+        `update pgjobs_jobs set state = 'failed', error = 'abandoned'
+         where id = $1 and state = 'interrupted' returning id`,
+        [id],
+      );
+      return row !== null;
+    },
+
+    async get(id) {
+      return one(
+        `select id, queue, payload, dedupe_key as "dedupeKey", lock_key as "lockKey", state, attempts,
+                worker_id as "workerId", exit_code as "exitCode", error,
+                created_at as "createdAt", started_at as "startedAt", finished_at as "finishedAt"
+         from pgjobs_jobs where id = $1`,
+        [id],
+      );
+    },
+
+    async events(id, attempt) {
+      const { rows } = await pool.query(
+        'select attempt, seq, line from pgjobs_events where job_id = $1 and ($2::int is null or attempt = $2) order by attempt, seq',
+        [id, attempt ?? null],
+      );
+      return rows;
+    },
+  };
+}

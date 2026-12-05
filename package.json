@@ -1,0 +1,15 @@
+{
+  "name": "pgjobs",
+  "version": "0.1.0",
+  "description": "PostgreSQL job queue with idempotent enqueue and one running job per lock key",
+  "type": "module",
+  "bin": { "pgjobs": "bin/pgjobs.js" },
+  "exports": "./src/index.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
+}

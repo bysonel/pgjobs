@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { after, beforeEach, test } from 'node:test';
+import { runJob, work } from '../src/index.js';
+import { freshQueue } from './helpers.js';
+
+const { pool, queue, close } = await freshQueue();
+beforeEach(() => pool.query('truncate pgjobs_jobs cascade'));
+after(close);
+
+const node = process.execPath;
+const options = (script, extra = {}) => ({
+  workerId: 'w1',
+  command: node,
+  args: ['-e', script],
+  timeoutMs: 5000,
+  heartbeatMs: 100,
+  ...extra,
+});
+
+async function claimed(payload, opts) {
+  const { id } = await queue.enqueue('q', payload, opts);
+  const job = await queue.claim('q', 'w1');
+  assert.equal(job.id, id);
+  return job;
+}
+
+test('gives the payload to the program and stores what it prints', async () => {
+  const job = await claimed({ host: 'db-1' });
+  const echo = `
+    let input = '';
+    process.stdin.on('data', (chunk) => (input += chunk)).on('end', () => {
+      console.log(JSON.stringify({ got: JSON.parse(input), job: process.env.PGJOBS_JOB_ID, attempt: process.env.PGJOBS_ATTEMPT }));
+      console.log('done');
+      console.error('not stored');
+    });`;
+  const outcome = await runJob(queue, job, options(echo));
+
+  assert.deepEqual(outcome, { exitCode: 0, error: null });
+  const stored = await queue.get(job.id);
+  assert.equal(stored.state, 'succeeded');
+  const events = await queue.events(job.id);
+  assert.deepEqual(events.map((e) => e.seq), [1, 2]);
+  assert.deepEqual(JSON.parse(events[0].line), { got: { host: 'db-1' }, job: job.id, attempt: '1' });
+  assert.equal(events[1].line, 'done');
+});
+
+test('a non-zero exit is a failure with the exit code', async () => {
+  const job = await claimed(null);
+  const outcome = await runJob(queue, job, options('console.log("partial"); process.exit(3)'));
+  assert.deepEqual(outcome, { exitCode: 3, error: null });
+  const stored = await queue.get(job.id);
+  assert.deepEqual([stored.state, stored.exitCode], ['failed', 3]);
+  assert.equal((await queue.events(job.id)).length, 1);
+});
+
+test('a program that runs past the timeout is killed and failed', async () => {
+  const job = await claimed(null);
+  const began = Date.now();
+  const outcome = await runJob(queue, job, options('setTimeout(() => {}, 60000)', { timeoutMs: 300 }));
+  assert.deepEqual(outcome, { exitCode: null, error: 'timeout' });
+  assert.ok(Date.now() - began < 3000);
+  assert.equal((await queue.get(job.id)).state, 'failed');
+});
+
+test('a program that cannot be started is a failure', async () => {
+  const job = await claimed(null);
+  const outcome = await runJob(queue, job, { ...options(''), command: '/nonexistent/program', args: [] });
+  assert.deepEqual(outcome, { exitCode: null, error: 'spawn_failed' });
+  assert.equal((await queue.get(job.id)).error, 'spawn_failed');
+});
+
+test('a worker that lost the job stops the program and records nothing', async () => {
+  const job = await claimed(null, { lockKey: 'env-1' });
+  const running = runJob(queue, job, options('setTimeout(() => {}, 60000)'));
+  await pool.query("update pgjobs_jobs set heartbeat_at = now() - interval '1 hour' where id = $1", [job.id]);
+  assert.deepEqual(await queue.reap('q', 1000), [job.id]);
+
+  const began = Date.now();
+  assert.equal(await running, null);
+  assert.ok(Date.now() - began < 3000, 'the program was not killed');
+  assert.equal((await queue.get(job.id)).state, 'interrupted');
+});
+
+test('work runs queued jobs in order until it is told to stop', async () => {
+  const ids = [];
+  for (const n of [1, 2, 3]) ids.push((await queue.enqueue('q', n, { lockKey: 'serial' })).id);
+  const stop = new AbortController();
+  const finished = [];
+  await work(queue, 'q', {
+    ...options('process.stdin.on("data", (d) => process.stdout.write(d))'),
+    signal: stop.signal,
+    pollMs: 50,
+    staleMs: 1000,
+    onJob: (job, outcome) => {
+      finished.push([job.id, outcome.exitCode]);
+      if (finished.length === 3) stop.abort();
+    },
+  });
+  assert.deepEqual(finished, ids.map((id) => [id, 0]));
+  for (const [i, id] of ids.entries()) {
+    assert.equal((await queue.events(id))[0].line, String(i + 1));
+  }
+});
+
+test('work refuses a stale window shorter than two heartbeats', async () => {
+  await assert.rejects(work(queue, 'q', { workerId: 'w1', command: node, heartbeatMs: 1000, staleMs: 1500 }), RangeError);
+});
