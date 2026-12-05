@@ -1,0 +1,17 @@
+# Local PostgreSQL for the tests. It listens on the loopback address only.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pgjobs
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: pgjobs
+    ports:
+      - "127.0.0.1:55455:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgjobs -d pgjobs"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
