@@ -38,7 +38,7 @@ pgjobs work <queue> [--timeout <seconds>] [--stale <seconds>] -- <program> [args
 
 - `--timeout` kills a program that runs longer, 600 seconds by default. The program runs in its own process group, and a timeout or a lost job kills the whole group, including processes the program started.
 - `--stale` is how long a running job may go without a heartbeat before it counts as interrupted, 30 seconds by default. Workers send a heartbeat every third of this window.
-- The program gets `PGJOBS_JOB_ID` and `PGJOBS_ATTEMPT` in its environment. Its standard error is discarded. At most 1000 lines of up to 8192 characters each are stored per attempt.
+- The program gets `PGJOBS_JOB_ID` and `PGJOBS_ATTEMPT` in its environment. Its standard error is discarded. At most 1000 lines of up to 8192 characters each are stored per attempt. A NUL character in a line is stored as U+FFFD, and a line the database refuses is dropped without failing the job.
 - After SIGINT or SIGTERM the worker claims no new job and exits when the current one ends. Ctrl-C in the terminal reaches only the worker, not the running program.
 
 ## Library

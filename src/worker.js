@@ -49,7 +49,10 @@ export async function runJob(queue, job, { workerId, command, args = [], timeout
   createInterface({ input: child.stdout }).on('line', (line) => {
     if (seq >= MAX_EVENTS) return;
     seq += 1;
-    writes.push(queue.addEvent(job.id, job.attempt, seq, line.slice(0, MAX_LINE)));
+    // PostgreSQL text cannot hold U+0000. A line that still fails to store is
+    // dropped, so one bad line cannot crash the worker while the program runs.
+    const stored = line.slice(0, MAX_LINE).replaceAll('\u0000', '\ufffd');
+    writes.push(queue.addEvent(job.id, job.attempt, seq, stored).catch(() => {}));
   });
 
   const result = await exited;
