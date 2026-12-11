@@ -12,15 +12,23 @@ const MAX_LINE = 8192;
  * taken away from this worker before it finished.
  */
 export async function runJob(queue, job, { workerId, command, args = [], timeoutMs, heartbeatMs }) {
+  // The program leads its own process group, so stopping it also stops the
+  // processes it started. Otherwise a child that keeps standard output open
+  // holds the job past its timeout.
   const child = spawn(command, args, {
     stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, PGJOBS_JOB_ID: job.id, PGJOBS_ATTEMPT: String(job.attempt) },
+    detached: true,
   });
 
   let reason = null;
   const stop = (why) => {
     reason ??= why;
-    child.kill('SIGKILL');
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      child.kill('SIGKILL');
+    }
   };
   const timer = setTimeout(() => stop('timeout'), timeoutMs);
   const beat = setInterval(async () => {
