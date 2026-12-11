@@ -62,6 +62,22 @@ test('a program that runs past the timeout is killed and failed', async () => {
   assert.equal((await queue.get(job.id)).state, 'failed');
 });
 
+test('a line PostgreSQL cannot store does not stop the job from being recorded', async () => {
+  const job = await claimed(null);
+  const outcome = await runJob(queue, job, options('console.log("a\\u0000b"); console.log("next")'));
+  assert.deepEqual(outcome, { exitCode: 0, error: null });
+  assert.equal((await queue.get(job.id)).state, 'succeeded');
+  assert.deepEqual((await queue.events(job.id)).map((e) => e.line), ['a�b', 'next']);
+});
+
+test('a failed output write does not stop the job from being recorded', async () => {
+  const job = await claimed(null);
+  const broken = { ...queue, addEvent: () => Promise.reject(new Error('database went away')) };
+  const outcome = await runJob(broken, job, options('console.log("lost")'));
+  assert.deepEqual(outcome, { exitCode: 0, error: null });
+  assert.equal((await queue.get(job.id)).state, 'succeeded');
+});
+
 test('a program that cannot be started is a failure', async () => {
   const job = await claimed(null);
   const outcome = await runJob(queue, job, { ...options(''), command: '/nonexistent/program', args: [] });
