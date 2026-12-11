@@ -1,6 +1,9 @@
 import { readFile } from 'node:fs/promises';
 
 const UNIQUE_VIOLATION = '23505';
+// Sent with the queue name whenever a job of that queue may have become
+// claimable: added, queued again, or a lock key released.
+const CHANNEL = 'pgjobs';
 export const STATES = ['queued', 'running', 'succeeded', 'failed', 'interrupted'];
 const COLUMNS = `id, queue, payload, dedupe_key as "dedupeKey", lock_key as "lockKey", state, attempts,
   worker_id as "workerId", exit_code as "exitCode", error,
@@ -36,10 +39,12 @@ export function createQueue(pool) {
       checkKey('dedupeKey', dedupeKey);
       checkKey('lockKey', lockKey);
       const created = await one(
-        `insert into pgjobs_jobs (queue, payload, dedupe_key, lock_key)
-         values ($1, $2::jsonb, $3, $4)
-         on conflict (queue, dedupe_key) where dedupe_key is not null do nothing
-         returning id`,
+        `with created as (
+           insert into pgjobs_jobs (queue, payload, dedupe_key, lock_key)
+           values ($1, $2::jsonb, $3, $4)
+           on conflict (queue, dedupe_key) where dedupe_key is not null do nothing
+           returning id)
+         select id, pg_notify('${CHANNEL}', $1) from created`,
         [queue, JSON.stringify(payload ?? null), dedupeKey ?? null, lockKey ?? null],
       );
       if (created) return { id: created.id, created: true };
@@ -101,7 +106,8 @@ export function createQueue(pool) {
       const row = await one(
         `update pgjobs_jobs
          set state = $3, exit_code = $4, error = $5, finished_at = now()
-         where id = $1 and worker_id = $2 and state = 'running' returning id`,
+         where id = $1 and worker_id = $2 and state = 'running'
+         returning id, pg_notify('${CHANNEL}', queue)`,
         [id, workerId, state, exitCode, error],
       );
       return row !== null;
@@ -135,7 +141,8 @@ export function createQueue(pool) {
     async retry(id) {
       const row = await one(
         `update pgjobs_jobs set state = 'queued', worker_id = null, heartbeat_at = null
-         where id = $1 and state in ('failed', 'interrupted') returning id`,
+         where id = $1 and state in ('failed', 'interrupted')
+         returning id, pg_notify('${CHANNEL}', queue)`,
         [id],
       );
       return row !== null;
@@ -145,10 +152,40 @@ export function createQueue(pool) {
     async abandon(id) {
       const row = await one(
         `update pgjobs_jobs set state = 'failed', error = 'abandoned'
-         where id = $1 and state = 'interrupted' returning id`,
+         where id = $1 and state = 'interrupted'
+         returning id, pg_notify('${CHANNEL}', queue)`,
         [id],
       );
       return row !== null;
+    },
+
+    /**
+     * Calls onWake whenever a job of the queue may have become claimable.
+     * Listens on a connection of its own, outside the pool, so a worker on a
+     * pool of one connection can still claim jobs. A notification can be
+     * missed while that connection is down, so callers keep polling as well.
+     * Returns a function that closes the connection.
+     */
+    async subscribe(queue, onWake) {
+      checkKey('queue', queue, true);
+      const client = new pool.Client(pool.options);
+      const onNotification = (message) => {
+        if (message.channel === CHANNEL && message.payload === queue) onWake();
+      };
+      client.on('notification', onNotification);
+      // Without a listener a dropped connection would crash the process.
+      client.on('error', () => {});
+      try {
+        await client.connect();
+        await client.query(`listen ${CHANNEL}`);
+      } catch (error) {
+        await client.end().catch(() => {});
+        throw error;
+      }
+      return async () => {
+        client.off('notification', onNotification);
+        await client.end().catch(() => {});
+      };
     },
 
     /** Cancels a job that has not started. It becomes failed with error 'canceled'. */

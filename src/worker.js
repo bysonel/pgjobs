@@ -76,14 +76,27 @@ export async function runJob(queue, job, { workerId, command, args = [], timeout
 export async function work(queue, name, options) {
   const { workerId, signal, pollMs = 1000, heartbeatMs = 5000, staleMs = 30000, timeoutMs = 600000, onJob } = options;
   if (staleMs < heartbeatMs * 2) throw new RangeError('staleMs must be at least twice heartbeatMs');
-  while (!signal?.aborted) {
-    await queue.reap(name, staleMs);
-    const job = await queue.claim(name, workerId);
-    if (!job) {
-      await sleep(pollMs, undefined, { signal }).catch(() => {});
-      continue;
+  // A notification ends the wait early. Without one the worker still polls.
+  let wake = new AbortController();
+  const stopWaiting = () => wake.abort();
+  signal?.addEventListener('abort', stopWaiting);
+  const unsubscribe = await queue.subscribe?.(name, stopWaiting).catch(() => null);
+  try {
+    for (;;) {
+      // Armed before claiming, so a job added during the claim is not missed.
+      wake = new AbortController();
+      if (signal?.aborted) break;
+      await queue.reap(name, staleMs);
+      const job = await queue.claim(name, workerId);
+      if (!job) {
+        await sleep(pollMs, undefined, { signal: wake.signal }).catch(() => {});
+        continue;
+      }
+      const outcome = await runJob(queue, job, { ...options, workerId, timeoutMs, heartbeatMs });
+      onJob?.(job, outcome);
     }
-    const outcome = await runJob(queue, job, { ...options, workerId, timeoutMs, heartbeatMs });
-    onJob?.(job, outcome);
+  } finally {
+    signal?.removeEventListener('abort', stopWaiting);
+    await unsubscribe?.();
   }
 }
