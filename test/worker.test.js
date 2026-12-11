@@ -62,6 +62,15 @@ test('a program that runs past the timeout is killed and failed', async () => {
   assert.equal((await queue.get(job.id)).state, 'failed');
 });
 
+test('a timeout also stops the processes the program started', async () => {
+  const job = await claimed(null);
+  const began = Date.now();
+  const outcome = await runJob(queue, job, { ...options(''), command: 'sh', args: ['-c', 'sleep 30; echo late'], timeoutMs: 300 });
+  assert.deepEqual(outcome, { exitCode: null, error: 'timeout' });
+  assert.ok(Date.now() - began < 3000, `waited ${Date.now() - began} ms for a child of the program`);
+  assert.deepEqual(await queue.events(job.id), []);
+});
+
 test('a line PostgreSQL cannot store does not stop the job from being recorded', async () => {
   const job = await claimed(null);
   const outcome = await runJob(queue, job, options('console.log("a\\u0000b"); console.log("next")'));
