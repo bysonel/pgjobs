@@ -157,38 +157,30 @@ export function createQueue(pool) {
 
     /**
      * Calls onWake whenever a job of the queue may have become claimable.
-     * Holds one pool connection until the returned function is called. A
-     * notification can be missed while the connection is down, so callers
-     * keep polling as well.
+     * Listens on a connection of its own, outside the pool, so a worker on a
+     * pool of one connection can still claim jobs. A notification can be
+     * missed while that connection is down, so callers keep polling as well.
+     * Returns a function that closes the connection.
      */
     async subscribe(queue, onWake) {
       checkKey('queue', queue, true);
-      const client = await pool.connect();
-      let broken = null;
+      const client = new pool.Client(pool.options);
       const onNotification = (message) => {
         if (message.channel === CHANNEL && message.payload === queue) onWake();
       };
-      const onError = (error) => { broken = error; };
       client.on('notification', onNotification);
-      client.on('error', onError);
+      // Without a listener a dropped connection would crash the process.
+      client.on('error', () => {});
       try {
+        await client.connect();
         await client.query(`listen ${CHANNEL}`);
       } catch (error) {
-        client.off('notification', onNotification);
-        client.release(error);
+        await client.end().catch(() => {});
         throw error;
       }
       return async () => {
         client.off('notification', onNotification);
-        try {
-          if (!broken) await client.query(`unlisten ${CHANNEL}`);
-        } catch (error) {
-          broken = error;
-        } finally {
-          // A connection that failed is closed instead of going back to the pool.
-          client.release(broken ?? undefined);
-          client.off('error', onError);
-        }
+        await client.end().catch(() => {});
       };
     },
 

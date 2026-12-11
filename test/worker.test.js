@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, test } from 'node:test';
-import { runJob, work } from '../src/index.js';
-import { freshQueue } from './helpers.js';
+import pg from 'pg';
+import { createQueue, runJob, work } from '../src/index.js';
+import { DATABASE_URL, freshQueue } from './helpers.js';
 
 const { pool, queue, close } = await freshQueue();
 beforeEach(() => pool.query('truncate pgjobs_jobs cascade'));
@@ -141,5 +142,25 @@ test('a worker that cannot listen still polls', async () => {
     staleMs: 1000,
     onJob: (claimed) => { done.push(claimed.id); stop.abort(); },
   });
+  assert.deepEqual(done, [job.id]);
+});
+
+test('a worker on a pool of one connection still runs jobs', { timeout: 8000 }, async () => {
+  // Waiting for a connection fails after 2 s instead of hanging the test.
+  const single = new pg.Pool({ connectionString: DATABASE_URL, max: 1, connectionTimeoutMillis: 2000 });
+  after(() => single.end());
+  const small = createQueue(single);
+  const job = await small.enqueue('q', 1);
+  const stop = new AbortController();
+  const done = [];
+  const deadline = setTimeout(() => stop.abort(), 5000);
+  await work(small, 'q', {
+    ...options('process.exit(0)'),
+    signal: stop.signal,
+    pollMs: 50,
+    staleMs: 1000,
+    onJob: (claimed) => { done.push(claimed.id); stop.abort(); },
+  });
+  clearTimeout(deadline);
   assert.deepEqual(done, [job.id]);
 });
