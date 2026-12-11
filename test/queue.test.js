@@ -96,3 +96,57 @@ test('rejects keys that are empty or contain spaces', async () => {
   await assert.rejects(queue.enqueue('q', 1, { lockKey: 'two words' }), TypeError);
   await assert.rejects(queue.claim('q', ''), TypeError);
 });
+
+test('list shows the newest jobs of a queue and can filter by state', async () => {
+  const a = await queue.enqueue('deploy', 'a', { lockKey: 'env-1' });
+  const b = await queue.enqueue('deploy', 'b');
+  await queue.enqueue('other', 'c');
+  await queue.claim('deploy', 'w1');
+  await pool.query("update pgjobs_jobs set heartbeat_at = now() - interval '1 hour' where id = $1", [a.id]);
+  await queue.reap('deploy', 1000);
+
+  assert.deepEqual((await queue.list('deploy')).map((job) => job.id), [b.id, a.id]);
+  assert.deepEqual((await queue.list('deploy', { state: 'interrupted' })).map((job) => job.id), [a.id]);
+  assert.deepEqual((await queue.list('deploy', { limit: 1 })).map((job) => job.id), [b.id]);
+  assert.equal((await queue.list('deploy', { state: 'interrupted' }))[0].lockKey, 'env-1');
+  await assert.rejects(queue.list('deploy', { state: 'lost' }), TypeError);
+  await assert.rejects(queue.list('deploy', { limit: 0 }), RangeError);
+});
+
+test('cancel stops a job that has not started and nothing else', async () => {
+  const waiting = await queue.enqueue('q', 'x', { lockKey: 'env-1' });
+  const next = await queue.enqueue('q', 'y', { lockKey: 'env-1' });
+  assert.equal(await queue.cancel(waiting.id), true);
+  const canceled = await queue.get(waiting.id);
+  assert.deepEqual([canceled.state, canceled.error], ['failed', 'canceled']);
+  assert.ok(canceled.finishedAt);
+  assert.equal(await queue.cancel(waiting.id), false, 'already canceled');
+
+  assert.equal((await queue.claim('q', 'w1')).id, next.id);
+  assert.equal(await queue.cancel(next.id), false, 'running');
+});
+
+test('prune deletes old finished jobs with their output and keeps the rest', async () => {
+  const done = await queue.enqueue('q', 'done');
+  const recent = await queue.enqueue('q', 'recent');
+  const stuck = await queue.enqueue('q', 'stuck');
+  const waiting = await queue.enqueue('q', 'waiting');
+  const elsewhere = await queue.enqueue('other', 'elsewhere');
+  for (const [job, exitCode] of [[done, 0], [recent, 1]]) {
+    await queue.claim('q', 'w1');
+    await queue.finish(job.id, 'w1', { exitCode });
+  }
+  await queue.addEvent(done.id, 1, 1, 'line');
+  await queue.claim('q', 'w1');
+  await pool.query("update pgjobs_jobs set heartbeat_at = now() - interval '1 hour' where id = $1", [stuck.id]);
+  await queue.reap('q', 1000);
+  await queue.claim('other', 'w1');
+  await queue.finish(elsewhere.id, 'w1', { exitCode: 0 });
+  await pool.query("update pgjobs_jobs set finished_at = now() - interval '10 days' where id = any($1)", [[done.id, stuck.id, elsewhere.id]]);
+
+  assert.equal(await queue.prune('q', 7 * 86_400_000), 1);
+  assert.equal(await queue.get(done.id), null);
+  assert.deepEqual(await queue.events(done.id), []);
+  for (const job of [recent, stuck, waiting, elsewhere]) assert.ok(await queue.get(job.id), 'kept');
+  await assert.rejects(queue.prune('q', -1), RangeError);
+});
