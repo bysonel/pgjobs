@@ -105,3 +105,41 @@ test('work runs queued jobs in order until it is told to stop', async () => {
 test('work refuses a stale window shorter than two heartbeats', async () => {
   await assert.rejects(work(queue, 'q', { workerId: 'w1', command: node, heartbeatMs: 1000, staleMs: 1500 }), RangeError);
 });
+
+test('a waiting worker starts a new job without waiting for the next poll', async () => {
+  const stop = new AbortController();
+  const started = [];
+  const running = work(queue, 'q', {
+    ...options('process.exit(0)'),
+    signal: stop.signal,
+    pollMs: 60_000,
+    staleMs: 1000,
+    onJob: (job) => started.push([job.id, Date.now()]),
+  });
+  // Let the worker find the queue empty and start waiting.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  const first = await queue.enqueue('q', 1, { lockKey: 'serial' });
+  const second = await queue.enqueue('q', 2, { lockKey: 'serial' });
+  const began = Date.now();
+  while (started.length < 2 && Date.now() - began < 5000) await new Promise((resolve) => setTimeout(resolve, 20));
+  stop.abort();
+  await running;
+  assert.deepEqual(started.map(([id]) => id), [first.id, second.id]);
+  assert.ok(started[1][1] - began < 3000, 'the jobs waited for the poll interval');
+});
+
+test('a worker that cannot listen still polls', async () => {
+  const stop = new AbortController();
+  const deaf = { ...queue, subscribe: () => Promise.reject(new Error('no connection')) };
+  const job = await queue.enqueue('q', 1);
+  const done = [];
+  await work(deaf, 'q', {
+    ...options('process.exit(0)'),
+    signal: stop.signal,
+    pollMs: 50,
+    staleMs: 1000,
+    onJob: (claimed) => { done.push(claimed.id); stop.abort(); },
+  });
+  assert.deepEqual(done, [job.id]);
+});

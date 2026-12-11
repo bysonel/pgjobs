@@ -39,6 +39,7 @@ pgjobs work <queue> [--timeout <seconds>] [--stale <seconds>] -- <program> [args
 - `--timeout` kills a program that runs longer, 600 seconds by default.
 - `--stale` is how long a running job may go without a heartbeat before it counts as interrupted, 30 seconds by default. Workers send a heartbeat every third of this window.
 - The program gets `PGJOBS_JOB_ID` and `PGJOBS_ATTEMPT` in its environment. Its standard error is discarded. At most 1000 lines of up to 8192 characters each are stored per attempt.
+- A waiting worker starts a job as soon as one is added, queued again, or its lock key is released. PostgreSQL `LISTEN` on the channel `pgjobs` wakes it, and it still checks the queue every second in case a notification is missed. This takes one extra database connection per worker.
 - After SIGINT or SIGTERM the worker claims no new job and exits when the current one ends.
 
 ## Library
