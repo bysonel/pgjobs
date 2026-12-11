@@ -26,9 +26,27 @@ Jobs are not retried automatically. Make a program safe to run twice before you 
 queued       waiting for a worker
 running      claimed by a worker that is sending heartbeats
 succeeded    the program exited with status 0
-failed       non-zero exit, timeout, start failure, or abandoned
+failed       non-zero exit, timeout, start failure, abandoned, or canceled
 interrupted  the worker stopped sending heartbeats
 ```
+
+## Looking after jobs
+
+```
+pgjobs list <queue> [--state <state>] [--limit <n>]
+pgjobs show <job id>
+pgjobs retry <job id>
+pgjobs abandon <job id>
+pgjobs cancel <job id>
+pgjobs prune <queue> --days <n>
+```
+
+- `list` prints one JSON line per job, newest first, without the payload. `--limit` is 50 by default and at most 1000. `pgjobs list <queue> --state interrupted` finds the jobs that wait for a decision.
+- `show` prints one job with its payload and every stored line.
+- `retry` queues a failed or interrupted job again. `abandon` marks an interrupted job failed and releases its lock key.
+- `cancel` marks a queued job failed with the error `canceled`. A running job cannot be canceled.
+- `prune` deletes succeeded and failed jobs that finished more than the given number of days ago, with their output. Interrupted jobs are never pruned.
+- `retry`, `abandon`, and `cancel` exit with status 1 when the job was not in a state they apply to.
 
 ## Running a worker
 
