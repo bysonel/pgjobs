@@ -4,6 +4,10 @@ const UNIQUE_VIOLATION = '23505';
 // Sent with the queue name whenever a job of that queue may have become
 // claimable: added, queued again, or a lock key released.
 const CHANNEL = 'pgjobs';
+export const STATES = ['queued', 'running', 'succeeded', 'failed', 'interrupted'];
+const COLUMNS = `id, queue, payload, dedupe_key as "dedupeKey", lock_key as "lockKey", state, attempts,
+  worker_id as "workerId", exit_code as "exitCode", error,
+  created_at as "createdAt", started_at as "startedAt", finished_at as "finishedAt"`;
 const KEY = /^[\x21-\x7e]{1,200}$/;
 
 function checkKey(name, value, required) {
@@ -184,14 +188,49 @@ export function createQueue(pool) {
       };
     },
 
-    async get(id) {
-      return one(
-        `select id, queue, payload, dedupe_key as "dedupeKey", lock_key as "lockKey", state, attempts,
-                worker_id as "workerId", exit_code as "exitCode", error,
-                created_at as "createdAt", started_at as "startedAt", finished_at as "finishedAt"
-         from pgjobs_jobs where id = $1`,
+    /** Cancels a job that has not started. It becomes failed with error 'canceled'. */
+    async cancel(id) {
+      const row = await one(
+        `update pgjobs_jobs set state = 'failed', error = 'canceled', finished_at = now()
+         where id = $1 and state = 'queued' returning id`,
         [id],
       );
+      return row !== null;
+    },
+
+    /**
+     * Deletes succeeded and failed jobs, with their output, that finished more
+     * than olderThanMs ago. Interrupted jobs are kept until someone decides.
+     * Returns how many jobs were deleted.
+     */
+    async prune(queue, olderThanMs) {
+      checkKey('queue', queue, true);
+      if (!Number.isFinite(olderThanMs) || olderThanMs < 0) throw new RangeError('olderThanMs must be zero or more');
+      const { rowCount } = await pool.query(
+        `delete from pgjobs_jobs
+         where queue = $1 and state in ('succeeded', 'failed')
+           and finished_at < now() - ($2::double precision * interval '1 millisecond')`,
+        [queue, olderThanMs],
+      );
+      return rowCount;
+    },
+
+    /** Jobs of one queue, newest first, optionally in one state. */
+    async list(queue, { state, limit = 50 } = {}) {
+      checkKey('queue', queue, true);
+      if (state != null && !STATES.includes(state)) throw new TypeError(`state must be one of ${STATES.join(', ')}`);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new RangeError('limit must be a whole number from 1 to 1000');
+      const { rows } = await pool.query(
+        `select ${COLUMNS} from pgjobs_jobs
+         where queue = $1 and ($2::text is null or state = $2)
+         order by created_at desc, id desc limit $3`,
+        [queue, state ?? null, limit],
+      );
+      return rows;
+    },
+
+    async get(id) {
+      return one(`select ${COLUMNS} from pgjobs_jobs where id = $1`, [id]);
     },
 
     async events(id, attempt) {

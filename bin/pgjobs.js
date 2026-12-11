@@ -3,15 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { parseArgs } from 'node:util';
 import pg from 'pg';
-import { createQueue, work } from '../src/index.js';
+import { STATES, createQueue, work } from '../src/index.js';
 
 const USAGE = `usage:
   pgjobs migrate
   pgjobs enqueue <queue> [--payload <json>] [--dedupe <key>] [--lock <key>]
   pgjobs work <queue> [--timeout <seconds>] [--stale <seconds>] -- <program> [args...]
+  pgjobs list <queue> [--state <state>] [--limit <n>]
   pgjobs show <job id>
   pgjobs retry <job id>
   pgjobs abandon <job id>
+  pgjobs cancel <job id>
+  pgjobs prune <queue> --days <n>
 
 The database comes from DATABASE_URL.`;
 
@@ -69,11 +72,31 @@ try {
       heartbeatMs: Math.floor((stale * 1000) / 3),
       onJob: (job, outcome) => console.log(JSON.stringify({ job: job.id, attempt: job.attempt, outcome })),
     });
+  } else if (command === 'list') {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: { state: { type: 'string' }, limit: { type: 'string', default: '50' } },
+    });
+    if (positionals.length !== 1) fail(USAGE);
+    const limit = Number(values.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) fail('--limit must be a whole number from 1 to 1000');
+    if (values.state !== undefined && !STATES.includes(values.state)) fail(`--state must be one of ${STATES.join(', ')}`);
+    for (const job of await queue.list(positionals[0], { state: values.state, limit })) {
+      const { payload, ...summary } = job;
+      console.log(JSON.stringify(summary));
+    }
+  } else if (command === 'prune') {
+    const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { days: { type: 'string' } } });
+    const days = Number(values.days);
+    if (positionals.length !== 1 || values.days === undefined) fail(USAGE);
+    if (!Number.isInteger(days) || days < 0) fail('--days must be a whole number from 0');
+    console.log(JSON.stringify({ deleted: await queue.prune(positionals[0], days * 86_400_000) }));
   } else if (command === 'show') {
     const job = await queue.get(rest[0]);
     if (!job) status = 1;
     else console.log(JSON.stringify({ ...job, events: await queue.events(job.id) }, null, 2));
-  } else if (command === 'retry' || command === 'abandon') {
+  } else if (command === 'retry' || command === 'abandon' || command === 'cancel') {
     const changed = await queue[command](rest[0]);
     console.log(JSON.stringify({ changed }));
     if (!changed) status = 1;

@@ -36,3 +36,6 @@ create table if not exists pgjobs_events (
   at      timestamptz not null default now(),
   primary key (job_id, attempt, seq)
 );
+
+create index if not exists pgjobs_jobs_by_queue
+  on pgjobs_jobs (queue, created_at, id);

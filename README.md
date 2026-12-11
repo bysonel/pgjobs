@@ -26,9 +26,27 @@ Jobs are not retried automatically. Make a program safe to run twice before you 
 queued       waiting for a worker
 running      claimed by a worker that is sending heartbeats
 succeeded    the program exited with status 0
-failed       non-zero exit, timeout, start failure, or abandoned
+failed       non-zero exit, timeout, start failure, abandoned, or canceled
 interrupted  the worker stopped sending heartbeats
 ```
+
+## Looking after jobs
+
+```
+pgjobs list <queue> [--state <state>] [--limit <n>]
+pgjobs show <job id>
+pgjobs retry <job id>
+pgjobs abandon <job id>
+pgjobs cancel <job id>
+pgjobs prune <queue> --days <n>
+```
+
+- `list` prints one JSON line per job, newest first, without the payload. `--limit` is 50 by default and at most 1000. `pgjobs list <queue> --state interrupted` finds the jobs that wait for a decision.
+- `show` prints one job with its payload and every stored line.
+- `retry` queues a failed or interrupted job again. `abandon` marks an interrupted job failed and releases its lock key.
+- `cancel` marks a queued job failed with the error `canceled`. A running job cannot be canceled.
+- `prune` deletes succeeded and failed jobs that finished more than the given number of days ago, with their output. Interrupted jobs are never pruned.
+- `retry`, `abandon`, and `cancel` exit with status 1 when the job was not in a state they apply to.
 
 ## Running a worker
 
@@ -36,11 +54,11 @@ interrupted  the worker stopped sending heartbeats
 pgjobs work <queue> [--timeout <seconds>] [--stale <seconds>] -- <program> [args...]
 ```
 
-- `--timeout` kills a program that runs longer, 600 seconds by default.
+- `--timeout` kills a program that runs longer, 600 seconds by default. The program runs in its own process group, and a timeout or a lost job kills the whole group, including processes the program started.
 - `--stale` is how long a running job may go without a heartbeat before it counts as interrupted, 30 seconds by default. Workers send a heartbeat every third of this window.
-- The program gets `PGJOBS_JOB_ID` and `PGJOBS_ATTEMPT` in its environment. Its standard error is discarded. At most 1000 lines of up to 8192 characters each are stored per attempt.
+- The program gets `PGJOBS_JOB_ID` and `PGJOBS_ATTEMPT` in its environment. Its standard error is discarded. At most 1000 lines of up to 8192 characters each are stored per attempt. A NUL character in a line is stored as U+FFFD, and a line the database refuses is dropped without failing the job.
 - A waiting worker starts a job as soon as one is added, queued again, or its lock key is released. PostgreSQL `LISTEN` on the channel `pgjobs` wakes it, and it still checks the queue every second in case a notification is missed. This takes one extra database connection per worker, outside the pool.
-- After SIGINT or SIGTERM the worker claims no new job and exits when the current one ends.
+- After SIGINT or SIGTERM the worker claims no new job and exits when the current one ends. Ctrl-C in the terminal reaches only the worker, not the running program.
 
 ## Library
 
