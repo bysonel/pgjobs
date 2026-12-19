@@ -1,20 +1,32 @@
 # pgjobs
 
-A job queue for Node.js 20 or later that keeps its state in PostgreSQL and runs each job as a separate program. A job's payload goes to the program's standard input as one JSON line, and every line the program prints is stored with the job.
+Run a command for each JSON job in PostgreSQL. A scheduler can submit the same request twice, and two workers can compete for work on the same host. A dedupe key handles the first case. A lock key handles the second.
+
+Use pgjobs for tasks such as deploying a release or probing a group of hosts, where repeating a half-finished command might cause trouble. If a worker disappears, the job waits for an operator to check what happened.
+
+## Try it locally
+
+Use Node.js 20 or later on Linux or macOS, with Docker Compose. The example starts a disposable PostgreSQL 16 database on port 55455. Run these commands in the checkout.
 
 ```sh
 npm ci
-export DATABASE_URL=postgres://user:password@localhost/app
+docker compose up -d --wait
+export DATABASE_URL=postgres://pgjobs:local-only@127.0.0.1:55455/pgjobs
 bin/pgjobs.js migrate
-bin/pgjobs.js enqueue probes --dedupe nightly-2026-12-05 --lock fleet-a --payload "$(cat request.json)"
-bin/pgjobs.js work probes -- ./hostprobe
-bin/pgjobs.js show <job id>
+bin/pgjobs.js enqueue demo --dedupe nightly --lock fleet-a --payload '{"host":"db-1"}'
+bin/pgjobs.js enqueue demo --dedupe nightly --lock fleet-a --payload '{"host":"db-1"}'
+bin/pgjobs.js work demo --once -- cat
+bin/pgjobs.js list demo
 ```
+
+On a fresh database, the two requests return the same ID. The first says `"created":true` and the second says `"created":false`. The list shows one succeeded job with one attempt. Use `bin/pgjobs.js show <job id>` to see the JSON that `cat` printed. Remove `--once` to keep the worker running.
+
+The local database uses temporary storage. Stopping it discards the jobs. Use a separate persistent database for real workloads.
 
 ## Guarantees
 
-- **One job per dedupe key.** Enqueueing again with the same queue and dedupe key returns the existing job instead of adding a second one, including when the calls race.
-- **One running job per lock key.** Jobs with the same lock key run one after another, even with many workers. A partial unique index enforces this, so two workers claiming at the same moment cannot both win.
+- **One job per dedupe key.** Enqueueing again with the same queue and dedupe key returns the existing job instead of adding a second one, including when the calls race. Pruning the completed job frees its dedupe key.
+- **One running job per lock key.** Within a queue, jobs with the same lock key run one after another, even with many workers. A partial unique index enforces this, so two workers claiming at the same moment cannot both win.
 - **Interrupted jobs wait for a person.** A running job whose worker stops sending heartbeats becomes `interrupted`. It keeps its lock key and is not run again automatically, because nobody knows how far it got. `retry` queues it again and `abandon` releases the lock.
 - **A late result is discarded.** A worker that lost its job, for example after a long network pause, cannot overwrite the state that was decided without it. It stops the program as soon as a heartbeat tells it the job is gone.
 
@@ -51,14 +63,15 @@ pgjobs prune <queue> --days <n>
 ## Running a worker
 
 ```
-pgjobs work <queue> [--timeout <seconds>] [--stale <seconds>] -- <program> [args...]
+pgjobs work <queue> [--once] [--timeout <seconds>] [--stale <seconds>] -- <program> [args...]
 ```
 
+- `--once` tries to claim one job. It exits with status 0 if no job was claimed or the command succeeded, and 1 if the command failed or lost ownership. Invalid arguments exit with status 2.
 - `--timeout` kills a program that runs longer, 600 seconds by default. The program runs in its own process group, and a timeout or a lost job kills the whole group, including processes the program started.
 - `--stale` is how long a running job may go without a heartbeat before it counts as interrupted, 30 seconds by default. Workers send a heartbeat every third of this window.
 - The program gets `PGJOBS_JOB_ID` and `PGJOBS_ATTEMPT` in its environment. Its standard error is discarded. At most 1000 lines of up to 8192 characters each are stored per attempt. A NUL character in a line is stored as U+FFFD, and a line the database refuses is dropped without failing the job.
 - A waiting worker starts a job as soon as one is added, queued again, or its lock key is released. PostgreSQL `LISTEN` on the channel `pgjobs` wakes it, and it still checks the queue every second in case a notification is missed. This takes one extra database connection per worker, outside the pool.
-- After SIGINT or SIGTERM the worker claims no new job and exits when the current one ends. Ctrl-C in the terminal reaches only the worker, not the running program.
+- On SIGINT or SIGTERM the worker lets the current program finish. A claim obtained during shutdown goes back to the queue without starting a program. Each claim consumes an attempt number, even when returned. Ctrl-C in the terminal reaches only the worker, not the running program.
 
 ## Library
 
@@ -76,6 +89,31 @@ await work(queue, 'mail', { workerId: 'mailer-1', command: './send-mail' });
 
 `examples/hostprobe.md` runs [hostprobe](https://github.com/bysonel/hostprobe) through the queue.
 
+## Recovery and upgrades
+
+If a deploy stops halfway, check the target before choosing a command. A missed heartbeat can mean a network outage while the old process is still running. A stale worker cannot overwrite the next attempt in PostgreSQL. The queue cannot undo a change already made on the target.
+
+1. Run `bin/pgjobs.js list deploy --state interrupted` and inspect the job with `show`.
+2. Make sure the previous process has stopped. Check its output and the target's state.
+3. Use `abandon` to release the lock without running the job again, or `retry` if repeating the command is safe.
+
+When upgrading from 0.1.0, stop the old workers and run `bin/pgjobs.js migrate` before restarting. The new unique index covers running and interrupted jobs. If a queue already has several holders of the same key, inspect those jobs before migrating. Migration keeps the old running-only index on existing databases.
+
+The CLI and `work()` pass the attempt number automatically. If you call the queue methods directly, pass the attempt returned by `claim` on every heartbeat and completion. Omitting it refers to attempt 1 only.
+
+```js
+const job = await queue.claim('deploy', workerId);
+if (job) {
+  const owned = await queue.heartbeat(job.id, workerId, job.attempt);
+  if (owned) {
+    const exitCode = await deploy(job.payload);
+    await queue.finish(job.id, workerId, { exitCode }, job.attempt);
+  }
+}
+```
+
+For a long command, use `work()` to keep sending heartbeats. A false return from `heartbeat` or `finish` means the attempt no longer owns the job.
+
 ## Tests
 
 ```sh
@@ -83,4 +121,6 @@ docker compose up -d --wait
 npm test
 ```
 
-The tests use the PostgreSQL in `compose.yml`, which listens on 127.0.0.1:55455. Set `TEST_DATABASE_URL` to use another database. The tests empty the pgjobs tables.
+The tests use the PostgreSQL in `compose.yml`, which listens on 127.0.0.1:55455. Set `TEST_DATABASE_URL` to use another database. The tests empty the pgjobs tables. Use a dedicated test database.
+
+[Worker ownership tests](test/ownership.test.js) exercise delayed results, reused worker IDs and simultaneous claims. [CLI tests](test/cli.test.js) send SIGTERM while PostgreSQL blocks a query and while a child process is running.
