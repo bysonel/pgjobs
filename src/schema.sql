@@ -20,10 +20,13 @@ create table if not exists pgjobs_jobs (
 create unique index if not exists pgjobs_jobs_dedupe
   on pgjobs_jobs (queue, dedupe_key) where dedupe_key is not null;
 
--- At most one job runs per lock key. claim() also checks this, but the index
--- is what holds when two workers claim at the same moment.
-create unique index if not exists pgjobs_jobs_one_running_per_lock
-  on pgjobs_jobs (queue, lock_key) where state = 'running' and lock_key is not null;
+-- Keep the lock while an operator decides what to do with an interrupted job.
+create unique index if not exists pgjobs_jobs_one_holder_per_lock
+  on pgjobs_jobs (queue, lock_key)
+  where state in ('running', 'interrupted') and lock_key is not null;
+
+create index if not exists pgjobs_jobs_heartbeats
+  on pgjobs_jobs (queue, heartbeat_at) where state = 'running';
 
 create index if not exists pgjobs_jobs_queued
   on pgjobs_jobs (queue, created_at, id) where state = 'queued';

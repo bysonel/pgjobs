@@ -18,8 +18,7 @@ function checkKey(name, value, required) {
 }
 
 /**
- * Queue operations on a `pg` pool. Every method is one statement, so each is
- * atomic without the caller holding a transaction.
+ * Queue operations on a `pg` pool. PostgreSQL serializes competing claims.
  */
 export function createQueue(pool) {
   const one = async (text, values) => (await pool.query(text, values)).rows[0] ?? null;
@@ -38,18 +37,21 @@ export function createQueue(pool) {
       checkKey('queue', queue, true);
       checkKey('dedupeKey', dedupeKey);
       checkKey('lockKey', lockKey);
-      const created = await one(
-        `with created as (
-           insert into pgjobs_jobs (queue, payload, dedupe_key, lock_key)
-           values ($1, $2::jsonb, $3, $4)
-           on conflict (queue, dedupe_key) where dedupe_key is not null do nothing
-           returning id)
-         select id, pg_notify('${CHANNEL}', $1) from created`,
-        [queue, JSON.stringify(payload ?? null), dedupeKey ?? null, lockKey ?? null],
-      );
-      if (created) return { id: created.id, created: true };
-      const existing = await one('select id from pgjobs_jobs where queue = $1 and dedupe_key = $2', [queue, dedupeKey]);
-      return { id: existing.id, created: false };
+      // A concurrent prune can remove a conflicting row before the lookup.
+      for (;;) {
+        const created = await one(
+          `with created as (
+             insert into pgjobs_jobs (queue, payload, dedupe_key, lock_key)
+             values ($1, $2::jsonb, $3, $4)
+             on conflict (queue, dedupe_key) where dedupe_key is not null do nothing
+             returning id)
+           select id, pg_notify('${CHANNEL}', $1) from created`,
+          [queue, JSON.stringify(payload ?? null), dedupeKey ?? null, lockKey ?? null],
+        );
+        if (created) return { id: created.id, created: true };
+        const existing = await one('select id from pgjobs_jobs where queue = $1 and dedupe_key = $2', [queue, dedupeKey]);
+        if (existing) return { id: existing.id, created: false };
+      }
     },
 
     /**
@@ -87,12 +89,24 @@ export function createQueue(pool) {
       }
     },
 
-    /** Returns false when this worker no longer owns the job. */
-    async heartbeat(id, workerId) {
+    /** Return a claim that never started. Keep the attempt number spent. */
+    async release(id, workerId, attempt) {
+      const row = await one(
+        `update pgjobs_jobs
+         set state = 'queued', worker_id = null, heartbeat_at = null, started_at = null
+         where id = $1 and worker_id = $2 and attempts = $3 and state = 'running'
+         returning id, pg_notify('${CHANNEL}', queue)`,
+        [id, workerId, attempt],
+      );
+      return row !== null;
+    },
+
+    /** An omitted attempt can only refer to the first claim. */
+    async heartbeat(id, workerId, attempt = 1) {
       const row = await one(
         `update pgjobs_jobs set heartbeat_at = now()
-         where id = $1 and worker_id = $2 and state = 'running' returning id`,
-        [id, workerId],
+         where id = $1 and worker_id = $2 and attempts = $3 and state = 'running' returning id`,
+        [id, workerId, attempt],
       );
       return row !== null;
     },
@@ -101,14 +115,14 @@ export function createQueue(pool) {
      * Records the outcome. Returns false, and changes nothing, when the job
      * was taken away from this worker in the meantime.
      */
-    async finish(id, workerId, { exitCode = null, error = null } = {}) {
+    async finish(id, workerId, { exitCode = null, error = null } = {}, attempt = 1) {
       const state = exitCode === 0 && error === null ? 'succeeded' : 'failed';
       const row = await one(
         `update pgjobs_jobs
          set state = $3, exit_code = $4, error = $5, finished_at = now()
-         where id = $1 and worker_id = $2 and state = 'running'
+         where id = $1 and worker_id = $2 and attempts = $6 and state = 'running'
          returning id, pg_notify('${CHANNEL}', queue)`,
-        [id, workerId, state, exitCode, error],
+        [id, workerId, state, exitCode, error, attempt],
       );
       return row !== null;
     },
@@ -126,6 +140,8 @@ export function createQueue(pool) {
      * returns their ids. They are not queued again automatically.
      */
     async reap(queue, staleMs) {
+      checkKey('queue', queue, true);
+      if (!Number.isFinite(staleMs) || staleMs <= 0) throw new RangeError('staleMs must be positive');
       const { rows } = await pool.query(
         `update pgjobs_jobs
          set state = 'interrupted', error = 'worker_lost', finished_at = now()
