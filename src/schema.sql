@@ -42,3 +42,26 @@ create table if not exists pgjobs_events (
 
 create index if not exists pgjobs_jobs_by_queue
   on pgjobs_jobs (queue, created_at, id);
+
+-- Each state change has its own row, even when the program printed nothing.
+create table if not exists pgjobs_history (
+  seq        bigint generated always as identity primary key,
+  job_id     uuid not null references pgjobs_jobs(id) on delete cascade,
+  attempt    integer not null,
+  action     text not null,
+  state      text not null,
+  worker_id  text,
+  exit_code  integer,
+  error      text,
+  actor      text,
+  reason     text,
+  at         timestamptz not null default clock_timestamp()
+);
+
+create index if not exists pgjobs_history_by_job on pgjobs_history (job_id, seq);
+
+-- Capture only what we know at upgrade time. Earlier attempts have no history.
+insert into pgjobs_history (job_id, attempt, action, state, worker_id, exit_code, error)
+select j.id, j.attempts, 'snapshot', j.state, j.worker_id, j.exit_code, j.error
+from pgjobs_jobs j
+where not exists (select 1 from pgjobs_history h where h.job_id = j.id);
