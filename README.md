@@ -27,7 +27,7 @@ The local database uses temporary storage. Stopping it discards the jobs. Use a 
 
 - **One job per dedupe key.** Enqueueing again with the same queue and dedupe key returns the existing job instead of adding a second one, including when the calls race. Pruning the completed job frees its dedupe key.
 - **One running job per lock key.** Within a queue, jobs with the same lock key run one after another, even with many workers. A partial unique index enforces this, so two workers claiming at the same moment cannot both win.
-- **Interrupted jobs wait for a person.** A running job whose worker stops sending heartbeats becomes `interrupted`. It keeps its lock key and is not run again automatically, because nobody knows how far it got. `retry` queues it again and `abandon` releases the lock.
+- **Interrupted jobs wait for a person.** A running job whose worker stops sending heartbeats becomes `interrupted`. It keeps its lock key and is not run again automatically, because nobody knows how far it got. `retry` queues it again and `abandon` releases the lock. Use `resolve` if you verified that the command took effect.
 - **A late result is discarded.** A worker that lost its job, for example after a long network pause, cannot overwrite the state that was decided without it. It stops the program as soon as a heartbeat tells it the job is gone.
 
 Jobs are not retried automatically. Make a program safe to run twice before you call `retry` on it.
@@ -37,7 +37,7 @@ Jobs are not retried automatically. Make a program safe to run twice before you 
 ```
 queued       waiting for a worker
 running      claimed by a worker that is sending heartbeats
-succeeded    the program exited with status 0
+succeeded    the program exited with status 0 or an operator confirmed success
 failed       non-zero exit, timeout, start failure, abandoned, or canceled
 interrupted  the worker stopped sending heartbeats
 ```
@@ -47,18 +47,22 @@ interrupted  the worker stopped sending heartbeats
 ```
 pgjobs list <queue> [--state <state>] [--limit <n>]
 pgjobs show <job id>
+pgjobs history <job id>
 pgjobs retry <job id>
 pgjobs abandon <job id>
 pgjobs cancel <job id>
+pgjobs resolve <job id> --if-attempt <n> --actor <name> --reason <text>
 pgjobs prune <queue> --days <n>
 ```
 
 - `list` prints one JSON line per job, newest first, without the payload. `--limit` is 50 by default and at most 1000. `pgjobs list <queue> --state interrupted` finds the jobs that wait for a decision.
 - `show` prints one job with its payload and every stored line.
+- `history` prints one JSON line per state change, oldest first. It includes the attempt, worker, outcome and any operator decision. Use `show` for the payload and program output. The library returns the same history with `await queue.history(id)`.
 - `retry` queues a failed or interrupted job again. `abandon` marks an interrupted job failed and releases its lock key.
 - `cancel` marks a queued job failed with the error `canceled`. A running job cannot be canceled.
-- `prune` deletes succeeded and failed jobs that finished more than the given number of days ago, with their output. Interrupted jobs are never pruned.
-- `retry`, `abandon`, and `cancel` exit with status 1 when the job was not in a state they apply to.
+- `prune` deletes succeeded and failed jobs that finished more than the given number of days ago, with their output and history. Interrupted jobs are never pruned.
+- `resolve` marks an interrupted job as succeeded and releases the lock without running the command again. The exit code stays null because the worker never reported one.
+- A decision exits with status 1 if the job is missing or the state or attempt no longer matches. Invalid arguments exit with status 2. Neither case adds a history entry.
 
 ## Running a worker
 
@@ -95,9 +99,25 @@ If a deploy stops halfway, check the target before choosing a command. A missed 
 
 1. Run `bin/pgjobs.js list deploy --state interrupted` and inspect the job with `show`.
 2. Make sure the previous process has stopped. Check its output and the target's state.
-3. Use `abandon` to release the lock without running the job again, or `retry` if repeating the command is safe.
+3. Check `history` for the attempt number. If the target already has the expected release, record what you checked with `resolve`. If the result is uncertain, leave the job interrupted.
 
-When upgrading from 0.1.0, stop the old workers and run `bin/pgjobs.js migrate` before restarting. The new unique index covers running and interrupted jobs. If a queue already has several holders of the same key, inspect those jobs before migrating. Migration keeps the old running-only index on existing databases.
+For example, if you verified that attempt 2 deployed the expected release, set `job` to the job ID and run the following commands.
+
+```sh
+bin/pgjobs.js history "$job"
+bin/pgjobs.js resolve "$job" --if-attempt 2 --actor ops-1 --reason "Verified release 42 on the target"
+bin/pgjobs.js history "$job"
+```
+
+Use `bin/pgjobs.js retry "$job" --if-state interrupted --if-attempt 2` if you know the command is safe to repeat. The state check prevents a retry after someone else has abandoned the same attempt. To close an interrupted job as failed, use `abandon`.
+
+`resolve` requires all three options. For `retry`, `abandon` and `cancel`, you can supply `--if-attempt` and an optional pair of `--actor` and `--reason`. The actor is a label you supply. pgjobs does not authenticate it. Keep secrets out of the reason. The library accepts the same fields as options, for example `await queue.retry(id, { ifState: 'interrupted', ifAttempt: 2, actor: 'ops-1', reason: 'Target unchanged' })`.
+
+PostgreSQL saves each state change and its history entry together. When you retry, pgjobs clears the previous outcome from the queued job. You can still find that outcome in its history.
+
+### Upgrading to 0.2.0
+
+To upgrade from 0.1.0, pause submissions and stop the old workers. Run `bin/pgjobs.js migrate` before you restart with the new code. Each existing job gets one `snapshot` entry at migration time. Earlier changes cannot be reconstructed. The new unique index covers running and interrupted jobs. Before migrating, check for multiple running or interrupted jobs that hold the same key in a queue. Resolve any conflicts first. Migration keeps the old running-only index on existing databases.
 
 The CLI and `work()` pass the attempt number automatically. If you call the queue methods directly, pass the attempt returned by `claim` on every heartbeat and completion. Omitting it refers to attempt 1 only.
 
@@ -123,4 +143,4 @@ npm test
 
 The tests use the PostgreSQL in `compose.yml`, which listens on 127.0.0.1:55455. Set `TEST_DATABASE_URL` to use another database. The tests empty the pgjobs tables. Use a dedicated test database.
 
-[Worker ownership tests](test/ownership.test.js) exercise delayed results, reused worker IDs and simultaneous claims. [CLI tests](test/cli.test.js) send SIGTERM while PostgreSQL blocks a query and while a child process is running.
+[History tests](test/history.test.js) cover competing decisions and failed history writes. [Worker ownership tests](test/ownership.test.js) exercise delayed results, reused worker IDs and simultaneous claims. [CLI tests](test/cli.test.js) send SIGTERM while PostgreSQL blocks a query and while a child process is running.
