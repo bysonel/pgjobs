@@ -86,7 +86,7 @@ test('retry queues a failed or interrupted job again and nothing else', async ()
   const again = await queue.claim('q', 'w2');
   assert.equal(again.id, job.id);
   assert.equal(again.attempt, 2);
-  await queue.finish(job.id, 'w2', { exitCode: 0 });
+  assert.equal(await queue.finish(job.id, 'w2', { exitCode: 0 }, again.attempt), true);
   assert.equal((await queue.get(job.id)).state, 'succeeded');
   assert.equal(await queue.retry(job.id), false, 'succeeded');
 });

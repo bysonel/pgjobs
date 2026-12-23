@@ -97,7 +97,11 @@ test('a program that cannot be started is a failure', async () => {
 
 test('a worker that lost the job stops the program and records nothing', async () => {
   const job = await claimed(null, { lockKey: 'env-1' });
-  const running = runJob(queue, job, options('setTimeout(() => {}, 60000)'));
+  let ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  const observed = { ...queue, addEvent: async () => { ready(); } };
+  const running = runJob(observed, job, options('console.log("started"); setTimeout(() => {}, 60000)', { heartbeatMs: 500 }));
+  await started;
   await pool.query("update pgjobs_jobs set heartbeat_at = now() - interval '1 hour' where id = $1", [job.id]);
   assert.deepEqual(await queue.reap('q', 1000), [job.id]);
 
@@ -188,4 +192,58 @@ test('a worker on a pool of one connection still runs jobs', { timeout: 8000 }, 
   });
   clearTimeout(deadline);
   assert.deepEqual(done, [job.id]);
+});
+
+test('invalid timers are rejected before the job is claimed', async () => {
+  const job = await queue.enqueue('q', 1);
+  for (const extra of [{ timeoutMs: 2 ** 31 }, { pollMs: 0 }, { heartbeatMs: -1 }, { staleMs: NaN }]) {
+    const stop = new AbortController();
+    stop.abort();
+    await assert.rejects(work(queue, 'q', { ...options(''), ...extra, signal: stop.signal }), RangeError);
+  }
+  assert.equal((await queue.get(job.id)).state, 'queued');
+});
+
+test('output is bounded across chunks, CRLF, a final partial line and excessive lines', async () => {
+  const job = await claimed(null);
+  const script = `
+    process.stdout.write("x".repeat(2 ** 20) + "\\r");
+    setTimeout(() => process.stdout.write("\\nend\\n" + "a\\n".repeat(1010)), 10);`;
+  assert.equal((await runJob(queue, job, options(script))).exitCode, 0);
+  const events = await queue.events(job.id);
+  assert.equal(events.length, 1000);
+  assert.equal(events[0].line, 'x'.repeat(8192));
+  assert.equal(events[1].line, 'end');
+  const other = await claimed(null);
+  await runJob(queue, other, options('process.stdout.write("a\\r\\nb\\rc")'));
+  assert.deepEqual((await queue.events(other.id)).map(e => e.line), ['a', 'b', 'c']);
+});
+
+test('a superseded claim cannot even start the program', async () => {
+  const old = await claimed(1);
+  await queue.finish(old.id, 'w1', { exitCode: 1 }, old.attempt);
+  await queue.retry(old.id);
+  await queue.claim('q', 'w1');
+  assert.equal(await runJob(queue, old, options('console.log("unexpected")')), null);
+  assert.deepEqual(await queue.events(old.id), []);
+});
+
+test('invalid commands and arguments leave pending work untouched', async () => {
+  const job = await queue.enqueue('q', 1);
+  for (const extra of [{ command: '' }, { args: ['bad\0arg'] }, { args: 'wrong' }]) {
+    await assert.rejects(work(queue, 'q', { ...options(''), ...extra }), TypeError);
+    assert.equal((await queue.get(job.id)).state, 'queued');
+  }
+});
+
+test('shutdown during the ownership check returns a claim before starting a program', async () => {
+  const job = await claimed(1);
+  const stop = new AbortController();
+  const guarded = { ...queue, async heartbeat(...args) {
+    stop.abort();
+    return queue.heartbeat(...args);
+  } };
+  assert.equal(await runJob(guarded, job, options('console.log("unexpected")', { signal: stop.signal })), null);
+  assert.deepEqual(await queue.events(job.id), []);
+  assert.equal((await queue.get(job.id)).state, 'queued');
 });
