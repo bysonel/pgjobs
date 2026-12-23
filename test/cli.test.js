@@ -124,3 +124,70 @@ test('--once runs at most one job and exits when the queue is empty', { timeout:
   assert.equal((await run(['work', 'q', '--once', '--', 'false'], 1)).code, 1);
   assert.equal((await queue.get(second.id)).state, 'failed');
 });
+
+test('operator decisions validate inputs and record only accepted changes', async () => {
+  const { id } = await queue.enqueue('q', 'hidden');
+  await queue.claim('q', 'worker');
+  await pool.query("update pgjobs_jobs set heartbeat_at = now() - interval '1 hour' where id = $1", [id]);
+  await queue.reap('q', 30000);
+  const by = ['--actor', 'ops', '--reason', 'Verified on target'];
+  for (const args of [
+    [], by, ['--if-attempt', '1'], ['--if-attempt', '0', ...by], ['--if-attempt', '1', ...by, '--actor', 'other'],
+    ...['', '-1', '0.1', '1e1', '2147483648'].map(n => ['--if-attempt', n, ...by]),
+  ]) await run(['resolve', id, ...args], 2);
+  for (const reason of ['', ' ', 'one\ntwo', 'a'.repeat(501)]) {
+    await run(['abandon', id, '--actor', 'ops', '--reason', reason], 2);
+  }
+  await run(['retry', id, '--actor', 'ops'], 2);
+  await run(['resolve', id, '--if-attempt', '2', ...by], 1);
+  assert.equal((await queue.get(id)).state, 'interrupted');
+  await run(['resolve', id, '--if-attempt', '1', ...by]);
+  await run(['abandon', id], 1);
+  const log = (await run(['history', id])).stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(log.map(e => e.action), ['enqueue', 'claim', 'interrupt', 'resolve']);
+  assert.equal(log.at(-1).actor, 'ops');
+  assert.equal(log.at(-1).reason, 'Verified on target');
+  assert.ok(log.every(e => !('payload' in e)));
+  await run(['history', id, 'extra'], 2);
+  await run(['history', '00000000-0000-0000-0000-000000000000'], 1);
+});
+
+test('a retry for an interrupted job cannot undo a later decision to abandon it', async () => {
+  const { id } = await queue.enqueue('q', 'example');
+  await queue.claim('q', 'worker');
+  await pool.query("update pgjobs_jobs set heartbeat_at = now() - interval '1 hour' where id = $1", [id]);
+  await queue.reap('q', 30000);
+  await run(['abandon', id, '--actor', 'ops', '--reason', 'Change withdrawn', '--if-attempt', '1']);
+  await run(['retry', id, '--if-state', 'running'], 2);
+  await run(['retry', id, '--if-attempt', '1', '--if-state', 'interrupted'], 1);
+  assert.equal((await queue.get(id)).error, 'abandoned');
+  await run(['retry', id, '--if-attempt', '1', '--if-state', 'failed']);
+  await run(['cancel', id, '--if-attempt', '0'], 1);
+  await run(['cancel', id, '--if-attempt', '1', '--actor', 'ops', '--reason', 'Window closed']);
+  const log = await queue.history(id);
+  assert.deepEqual(log.slice(-3).map(e => e.action), ['abandon', 'retry', 'cancel']);
+  assert.equal(log.at(-1).reason, 'Window closed');
+});
+
+test('after a worker crash, a second worker waits for confirmation before touching the same target', { timeout: 15000 }, async () => {
+  const { id } = await queue.enqueue('q', 1, { lockKey: 'app' });
+  const next = await queue.enqueue('q', 2, { lockKey: 'app' });
+  const proc = cli(['work', 'q', '--once', '--stale', '3', '--', process.execPath, '-e',
+    'console.log("applied"); setTimeout(() => {}, 1200)']);
+  try {
+    await until(async () => (await queue.events(id)).length === 1);
+    proc.child.kill('SIGKILL');
+    assert.equal((await proc.done).signal, 'SIGKILL');
+    await sleep(3200);
+    const once = ['work', 'q', '--once', '--stale', '3', '--', 'cat'];
+    assert.equal((await run(once)).stdout, '');
+    assert.equal((await queue.get(id)).state, 'interrupted');
+    assert.equal((await queue.get(next.id)).state, 'queued');
+    await run(['resolve', id, '--if-attempt', '1', '--actor', 'ops', '--reason', 'Checked the target']);
+    assert.equal(JSON.parse((await run(once)).stdout).job, next.id);
+    assert.equal((await queue.get(id)).attempts, 1);
+    assert.equal((await queue.get(next.id)).state, 'succeeded');
+  } finally {
+    if (proc.child.exitCode === null && !proc.child.signalCode) proc.child.kill('SIGKILL');
+  }
+});

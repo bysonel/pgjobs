@@ -11,9 +11,11 @@ const USAGE = `usage:
   pgjobs work <queue> [--once] [--timeout <seconds>] [--stale <seconds>] -- <program> [args...]
   pgjobs list <queue> [--state <state>] [--limit <n>]
   pgjobs show <job id>
-  pgjobs retry <job id>
-  pgjobs abandon <job id>
-  pgjobs cancel <job id>
+  pgjobs history <job id>
+  pgjobs retry <job id> [--if-state failed|interrupted] [--if-attempt <n>] [--actor <name> --reason <text>]
+  pgjobs abandon <job id> [--if-attempt <n>] [--actor <name> --reason <text>]
+  pgjobs cancel <job id> [--if-attempt <n>] [--actor <name> --reason <text>]
+  pgjobs resolve <job id> --if-attempt <n> --actor <name> --reason <text>
   pgjobs prune <queue> --days <n>
 
 The database comes from DATABASE_URL.`;
@@ -31,10 +33,11 @@ if (command === '--help' || command === '-h') {
 if (!command) fail(USAGE);
 if (!process.env.DATABASE_URL) fail('Set DATABASE_URL to a PostgreSQL connection string.');
 if (command === 'migrate' && rest.length) fail(USAGE);
-if (['show', 'retry', 'abandon', 'cancel'].includes(command)) {
-  if (rest.length !== 1 || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(rest[0])) {
+function jobId(args) {
+  if (args.length !== 1 || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(args[0])) {
     fail(command + ' requires one job UUID');
   }
+  return args[0];
 }
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
@@ -115,11 +118,30 @@ try {
     if (!/^\d+$/.test(values.days) || !Number.isSafeInteger(days * 86_400_000)) fail('--days must be a nonnegative integer representable in milliseconds');
     console.log(JSON.stringify({ deleted: await queue.prune(positionals[0], days * 86_400_000) }));
   } else if (command === 'show') {
-    const job = await queue.get(rest[0]);
+    const job = await queue.get(jobId(rest));
     if (!job) status = 1;
     else console.log(JSON.stringify({ ...job, events: await queue.events(job.id) }, null, 2));
-  } else if (command === 'retry' || command === 'abandon' || command === 'cancel') {
-    const changed = await queue[command](rest[0]);
+  } else if (command === 'history') {
+    const entries = await queue.history(jobId(rest));
+    if (!entries.length) status = 1;
+    for (const entry of entries) console.log(JSON.stringify(entry));
+  } else if (['retry', 'abandon', 'cancel', 'resolve'].includes(command)) {
+    const { values, positionals, tokens } = parseArgs({
+      args: rest, allowPositionals: true, tokens: true,
+      options: {
+        actor: { type: 'string' }, reason: { type: 'string' }, 'if-attempt': { type: 'string' },
+        ...(command === 'retry' ? { 'if-state': { type: 'string' } } : {}),
+      },
+    });
+    if (tokens.filter(t => t.kind === 'option').length !== Object.keys(values).length) {
+      fail('Use each option only once');
+    }
+    const attempt = values['if-attempt'];
+    if (attempt !== undefined && !/^\d+$/.test(attempt)) fail('--if-attempt must be a nonnegative integer');
+    const changed = await queue[command](jobId(positionals), {
+      actor: values.actor, reason: values.reason, ifState: values['if-state'],
+      ifAttempt: attempt === undefined ? undefined : Number(attempt),
+    });
     console.log(JSON.stringify({ changed }));
     if (!changed) status = 1;
   } else {
@@ -127,7 +149,7 @@ try {
   }
 } catch (error) {
   const usage = error.code?.startsWith('ERR_PARSE_ARGS_') ||
-    (error instanceof TypeError && /^(queue|workerId|lockKey|dedupeKey) must/.test(error.message));
+    (error instanceof TypeError && /^((queue|workerId|lockKey|dedupeKey|actor|reason|ifState|ifAttempt) must|resolve requires)/.test(error.message));
   console.error(usage ? error.message : 'pgjobs: ' + (error.code ?? 'operation failed'));
   status = usage ? 2 : 1;
 } finally {
